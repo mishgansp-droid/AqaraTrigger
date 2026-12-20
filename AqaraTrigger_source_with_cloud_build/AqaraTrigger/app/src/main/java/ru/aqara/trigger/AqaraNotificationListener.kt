@@ -57,6 +57,6 @@ class AqaraNotificationListener : NotificationListenerService() {
     }
 
     companion object {
-        const val AQARA_PACKAGE = "com.lumiunited.aqarahome"
+        const val AQARA_PACKAGE = "com.lumiunited.aqarahome.play"
     }
 }
