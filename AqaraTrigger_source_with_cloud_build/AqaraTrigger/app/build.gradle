@@ -6,6 +6,16 @@ plugins {
 android {
     namespace 'ru.aqara.trigger'
     compileSdk 35
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
     defaultConfig {
         applicationId 'ru.aqara.trigger'
         minSdk 26
