@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -17,8 +18,9 @@ import android.os.Looper
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -35,11 +37,14 @@ class TrafficService : Service() {
         private const val CHANNEL_ID = "mobile_traffic_meter"
         private const val NOTIFICATION_ID = 101
         private const val WORKERS = 4
-        // Several independent test endpoints prevent one server's limit from ending the session.
         private val DOWNLOAD_URLS = listOf(
             "https://speed.cloudflare.com/__down?bytes=100000000",
             "https://speedtest.tele2.net/100MB.zip",
             "https://speed.hetzner.de/100MB.bin"
+        )
+        private val INTERNET_CHECK_URLS = listOf(
+            "https://www.google.com/generate_204",
+            "https://www.cloudflare.com/cdn-cgi/trace"
         )
     }
 
@@ -47,16 +52,17 @@ class TrafficService : Service() {
     private val running = AtomicBoolean(false)
     private val workersStarted = AtomicBoolean(false)
     private val totalBytes = AtomicLong(0L)
-    @Volatile private var executor: ExecutorService? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
-
-    @Volatile private var networkAvailable = false
+    private val endpointCursor = AtomicLong(0L)
+    @Volatile private var workerPool: java.util.concurrent.ExecutorService? = null
+    @Volatile private var monitor: ScheduledExecutorService? = null
     @Volatile private var statusText = "Остановлено"
+    @Volatile private var workerStatus = "Ожидание запуска"
+    @Volatile private var diagnosticStatus = "Диагностика ещё не выполнялась"
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var sessionStartedAt = 0L
     private var previousSampleAt = 0L
     private var previousSampleBytes = 0L
-    private var endpointCursor = AtomicLong(0L)
 
     private val sampler = object : Runnable {
         override fun run() {
@@ -100,7 +106,9 @@ class TrafficService : Service() {
         sessionStartedAt = System.currentTimeMillis()
         previousSampleAt = sessionStartedAt
         previousSampleBytes = 0L
-        statusText = "Подключение к системной сети…"
+        workerStatus = "Запуск потоков загрузки"
+        diagnosticStatus = "Проверяю доступность интернета и серверов…"
+        publishStatus()
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, buildNotification(statusText), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -108,86 +116,77 @@ class TrafficService : Service() {
         }
         mainHandler.post(sampler)
 
-        // Observe Android's default network; do NOT request TRANSPORT_CELLULAR.
-        // When Happ VPN is active, Android routes this default network through the VPN.
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                networkAvailable = true
-                statusText = if (isVpnActive()) "Сеть подключена (VPN/системный маршрут)" else "Сеть подключена"
+                val caps = connectivity.getNetworkCapabilities(network)
+                val vpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                workerStatus = if (vpn) "Android: активен VPN-маршрут" else "Android: сеть доступна"
                 startWorkers()
-                sendUpdate(0L)
+                publishStatus()
             }
-
             override fun onLost(network: Network) {
-                networkAvailable = connectivity.activeNetwork != null
-                if (!networkAvailable) statusText = "Сеть потеряна — повторное подключение"
-                sendUpdate(0L)
+                workerStatus = if (connectivity.activeNetwork == null) "Android: сеть потеряна" else "Android: смена сети"
+                publishStatus()
             }
-
             override fun onUnavailable() {
-                networkAvailable = false
-                statusText = "Интернет недоступен — ожидание"
-                sendUpdate(0L)
+                workerStatus = "Android: сеть недоступна"
+                publishStatus()
             }
         }
         networkCallback = callback
         try {
             connectivity.registerDefaultNetworkCallback(callback)
-            val active = connectivity.activeNetwork
-            if (active != null) {
-                networkAvailable = true
-                statusText = if (isVpnActive()) "Сеть подключена (VPN/системный маршрут)" else "Сеть подключена"
-                startWorkers()
-            }
+            if (connectivity.activeNetwork != null) startWorkers()
         } catch (e: Exception) {
-            statusText = "Ошибка мониторинга сети: " + (e.localizedMessage ?: "неизвестно")
-            sendUpdate(0L)
+            workerStatus = "Ошибка мониторинга Android: ${errorName(e)}"
+            publishStatus()
         }
-    }
 
-    private fun isVpnActive(): Boolean {
-        val active = connectivity.activeNetwork ?: return false
-        val caps = connectivity.getNetworkCapabilities(active) ?: return false
-        return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+        monitor = Executors.newSingleThreadScheduledExecutor()
+        monitor?.scheduleWithFixedDelay({ runDiagnostics() }, 0, 30, TimeUnit.SECONDS)
     }
 
     private fun startWorkers() {
         if (!running.get() || !workersStarted.compareAndSet(false, true)) return
-        statusText = "Загрузка данных через системное подключение"
+        workerStatus = "Загрузка: запускаю 4 потока"
         val pool = Executors.newFixedThreadPool(WORKERS)
-        executor = pool
+        workerPool = pool
         repeat(WORKERS) { pool.execute { downloadLoop() } }
-        sendUpdate(0L)
+        publishStatus()
     }
 
     private fun downloadLoop() {
         var failures = 0
         while (running.get()) {
             var connection: HttpURLConnection? = null
+            var host = "сервер"
             try {
                 val index = Math.floorMod(endpointCursor.getAndIncrement(), DOWNLOAD_URLS.size.toLong()).toInt()
-                val baseUrl = DOWNLOAD_URLS[index]
-                val separator = if (baseUrl.contains("?")) "&" else "?"
-                val url = URL(baseUrl + separator + "mtm=" + System.currentTimeMillis() + "-" + Thread.currentThread().id)
-                // URL.openConnection() uses Android's default route, including an active VPN.
+                val base = DOWNLOAD_URLS[index]
+                host = URL(base).host
+                val separator = if (base.contains("?")) "&" else "?"
+                val url = URL(base + separator + "mtm=" + System.currentTimeMillis() + "-" + Thread.currentThread().id)
                 connection = (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 20000
-                    readTimeout = 30000
+                    connectTimeout = 15000
+                    readTimeout = 25000
                     useCaches = false
                     instanceFollowRedirects = true
                     setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
                     setRequestProperty("Pragma", "no-cache")
-                    setRequestProperty("User-Agent", "MobileTrafficMeter/1.2")
+                    setRequestProperty("User-Agent", "MobileTrafficMeter/1.3")
                     setRequestProperty("Accept-Encoding", "identity")
                 }
                 connection.connect()
                 val code = connection.responseCode
                 if (code !in 200..299) {
-                    statusText = "${url.host}: HTTP $code — переключение"
+                    workerStatus = "Загрузка: $host вернул HTTP $code"
+                    publishStatus()
                     failures++
                     sleepQuietly(backoff(failures))
                     continue
                 }
+                workerStatus = "Загрузка: данные идут с $host"
+                publishStatus()
                 failures = 0
                 connection.inputStream.use { input ->
                     val buffer = ByteArray(128 * 1024)
@@ -197,9 +196,14 @@ class TrafficService : Service() {
                         if (count > 0) totalBytes.addAndGet(count.toLong())
                     }
                 }
+                if (running.get()) {
+                    workerStatus = "Загрузка: $host завершил ответ, переподключаюсь"
+                    publishStatus()
+                }
             } catch (e: Exception) {
                 failures++
-                statusText = "${url.host}: ${e.javaClass.simpleName}: ${e.localizedMessage ?: "нет описания"}"
+                workerStatus = "Загрузка: $host — ${errorName(e)}"
+                publishStatus()
                 sleepQuietly(backoff(failures))
             } finally {
                 connection?.disconnect()
@@ -207,7 +211,62 @@ class TrafficService : Service() {
         }
     }
 
-    private fun backoff(failures: Int): Long = (500L * (1L shl failures.coerceAtMost(4))).coerceAtMost(8000L)
+    // Small Range probes check hosts without downloading their large test files.
+    private fun probe(urlText: String): String {
+        var c: HttpURLConnection? = null
+        try {
+            c = (URL(urlText).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                useCaches = false
+                setRequestProperty("Range", "bytes=0-0")
+                setRequestProperty("Cache-Control", "no-cache, no-store")
+                setRequestProperty("User-Agent", "MobileTrafficMeter-Diagnostic/1.3")
+            }
+            val code = c.responseCode
+            return if (code in 200..299) "OK($code)" else "HTTP $code"
+        } catch (e: Exception) {
+            return errorName(e)
+        } finally {
+            c?.disconnect()
+        }
+    }
+
+    private fun runDiagnostics() {
+        if (!running.get()) return
+        val hostResults = DOWNLOAD_URLS.map { url ->
+            val host = URL(url).host
+            "$host: ${probe(url)}"
+        }
+        val internetResults = INTERNET_CHECK_URLS.map { url ->
+            val host = URL(url).host
+            "$host: ${probe(url)}"
+        }
+        val hostOk = hostResults.count { it.contains(": OK(") }
+        val internetOk = internetResults.count { it.contains(": OK(") }
+        diagnosticStatus = when {
+            hostOk > 0 -> "Проверка серверов: доступно $hostOk/3"
+            internetOk > 0 -> "ВНИМАНИЕ: интернет есть, тестовые серверы недоступны"
+            else -> "НЕТ СВЯЗИ: недоступны и тестовые серверы, и контрольные сайты"
+        } + "\n" + hostResults.joinToString(" | ") +
+            "\nКонтроль интернета: " + internetResults.joinToString(" | ")
+        publishStatus()
+    }
+
+    private fun errorName(e: Exception): String {
+        val message = e.localizedMessage?.take(90)
+        return e.javaClass.simpleName + if (message.isNullOrBlank()) "" else ": $message"
+    }
+
+    private fun publishStatus() {
+        statusText = diagnosticStatus + "\n" + workerStatus
+        sendUpdate(0L)
+    }
+
+    private fun backoff(failures: Int): Long =
+        (1000L * (1L shl failures.coerceAtMost(5))).coerceAtMost(30000L)
 
     private fun resetCounter() {
         totalBytes.set(0L)
@@ -228,12 +287,13 @@ class TrafficService : Service() {
             stopSelf()
             return
         }
-        networkAvailable = false
         networkCallback?.let { try { connectivity.unregisterNetworkCallback(it) } catch (_: Exception) {} }
         networkCallback = null
         mainHandler.removeCallbacks(sampler)
-        executor?.shutdownNow()
-        executor = null
+        monitor?.shutdownNow()
+        monitor = null
+        workerPool?.shutdownNow()
+        workerPool = null
         workersStarted.set(false)
         statusText = "Остановлено"
         sendUpdate(0L)
@@ -262,7 +322,7 @@ class TrafficService : Service() {
                 Notification.Builder(this)
             }
         return builder.setContentTitle("Mobile Traffic Meter")
-            .setContentText(message)
+            .setContentText(message.replace('\n', ' ').take(180))
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_media_pause, "СТОП", stopIntent)
@@ -286,8 +346,8 @@ class TrafficService : Service() {
         networkCallback?.let { try { connectivity.unregisterNetworkCallback(it) } catch (_: Exception) {} }
         networkCallback = null
         mainHandler.removeCallbacks(sampler)
-        executor?.shutdownNow()
-        executor = null
+        monitor?.shutdownNow()
+        workerPool?.shutdownNow()
         super.onDestroy()
     }
 
