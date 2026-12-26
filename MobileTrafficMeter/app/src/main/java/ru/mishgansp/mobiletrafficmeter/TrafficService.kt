@@ -37,9 +37,9 @@ class TrafficService : Service() {
         private const val WORKERS = 4
         // Several independent test endpoints prevent one server's limit from ending the session.
         private val DOWNLOAD_URLS = listOf(
-            "https://speed.cloudflare.com/__down?bytes=25000000",
-            "https://speedtest.tele2.net/10MB.zip",
-            "https://speed.hetzner.de/10MB.bin"
+            "https://speed.cloudflare.com/__down?bytes=100000000",
+            "https://speedtest.tele2.net/100MB.zip",
+            "https://speed.hetzner.de/100MB.bin"
         )
     }
 
@@ -166,22 +166,24 @@ class TrafficService : Service() {
             var connection: HttpURLConnection? = null
             try {
                 val index = Math.floorMod(endpointCursor.getAndIncrement(), DOWNLOAD_URLS.size.toLong()).toInt()
-                val url = URL(DOWNLOAD_URLS[index])
+                val baseUrl = DOWNLOAD_URLS[index]
+                val separator = if (baseUrl.contains("?")) "&" else "?"
+                val url = URL(baseUrl + separator + "mtm=" + System.currentTimeMillis() + "-" + Thread.currentThread().id)
                 // URL.openConnection() uses Android's default route, including an active VPN.
                 connection = (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15000
-                    readTimeout = 15000
+                    connectTimeout = 20000
+                    readTimeout = 30000
                     useCaches = false
                     instanceFollowRedirects = true
-                    setRequestProperty("Cache-Control", "no-cache, no-store")
+                    setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
                     setRequestProperty("Pragma", "no-cache")
-                    setRequestProperty("User-Agent", "MobileTrafficMeter/1.1")
+                    setRequestProperty("User-Agent", "MobileTrafficMeter/1.2")
                     setRequestProperty("Accept-Encoding", "identity")
                 }
                 connection.connect()
                 val code = connection.responseCode
                 if (code !in 200..299) {
-                    statusText = "Сервер ${index + 1}: HTTP $code — переключение"
+                    statusText = "${url.host}: HTTP $code — переключение"
                     failures++
                     sleepQuietly(backoff(failures))
                     continue
@@ -197,7 +199,7 @@ class TrafficService : Service() {
                 }
             } catch (e: Exception) {
                 failures++
-                statusText = "Повтор подключения (${e.javaClass.simpleName})"
+                statusText = "${url.host}: ${e.javaClass.simpleName}: ${e.localizedMessage ?: "нет описания"}"
                 sleepQuietly(backoff(failures))
             } finally {
                 connection?.disconnect()
