@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -94,7 +95,11 @@ class TrafficService : Service() {
         previousSampleAt = sessionStartedAt
         previousSampleBytes = 0L
         statusText = "Ожидание мобильной сети"
-        startForeground(NOTIFICATION_ID, buildNotification(statusText))
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, buildNotification(statusText), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, buildNotification(statusText))
+        }
         mainHandler.post(sampler)
 
         val request = NetworkRequest.Builder()
@@ -148,7 +153,7 @@ class TrafficService : Service() {
             try {
                 connection = network.openConnection(URL(DOWNLOAD_URL)) as HttpURLConnection
                 connection.connectTimeout = 15000
-                connection.readTimeout = 30000
+                connection.readTimeout = 5000
                 connection.useCaches = false
                 connection.setRequestProperty("Cache-Control", "no-cache, no-store")
                 connection.setRequestProperty("Pragma", "no-cache")
