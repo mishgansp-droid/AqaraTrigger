@@ -79,7 +79,7 @@ class MainActivity : Activity() {
         addButton(root, "СТАРТ", TrafficService.ACTION_START)
         addButton(root, "СТОП", TrafficService.ACTION_STOP)
         addButton(root, "СБРОС", TrafficService.ACTION_RESET)
-        addText("Только мобильная сеть. Данные не сохраняются в файлы.", 13f, 0xFF666666.toInt())
+        addText("Текущее подключение Android, включая VPN. Диагностика серверов обновляется каждые 30 секунд.", 13f, 0xFF666666.toInt())
         addText("Следите за остатком пакета и условиями тарифа оператора.", 12f, 0xFFB3261E.toInt())
         setContentView(root)
     }
