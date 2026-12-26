@@ -37,10 +37,12 @@ class TrafficService : Service() {
         private const val CHANNEL_ID = "mobile_traffic_meter"
         private const val NOTIFICATION_ID = 101
         private const val WORKERS = 4
+        // Public static test files from independent hosting networks.
+        // Keep endpoints separate from the connectivity-check hosts below.
         private val DOWNLOAD_URLS = listOf(
-            "https://speed.cloudflare.com/__down?bytes=100000000",
-            "https://speedtest.tele2.net/100MB.zip",
-            "https://speed.hetzner.de/100MB.bin"
+            "https://lil1-rbx.speedtest.network.ovh.net/files/100Mb.dat",
+            "https://eu.speedtest.hostiserver.com/100MB",
+            "https://lg.liquidweb.com/static/files/100mb.bin"
         )
         private val INTERNET_CHECK_URLS = listOf(
             "https://www.google.com/generate_204",
